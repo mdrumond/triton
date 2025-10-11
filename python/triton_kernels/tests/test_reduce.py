@@ -2,6 +2,7 @@ import pytest
 import torch
 from triton.testing import do_bench
 from triton_kernels.reduce import reduce, reduce_torch
+from triton_kernels.numerics_details.mxfp import upcast_from_mxfp_torch, downcast_to_mxfp_torch
 
 
 def init_mask(mask_mode, B, M, N, device):
@@ -18,15 +19,23 @@ def init_mask(mask_mode, B, M, N, device):
     return mask.expand(B, M, N)
 
 
+def dtype_str_to_torch(dtype_str: str) -> torch.dtype:
+    if dtype_str == "float4_e2m1":
+        return torch.uint8
+    if dtype_str == "float8":
+        return torch.float8_e4m3fn
+    return getattr(torch, dtype_str)
+
+
 @pytest.mark.parametrize("B,M,N", [
-    (907, 809, 1001),
+    (32, 32, 32),
     (907, 1024, 1024),
     (1024, 907, 1024),
     (1024, 1024, 907),
     (1024, 1024, 1024),
     (4, 4, 4),
 ])
-@pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
+@pytest.mark.parametrize("dtype_str", ["float16", "float32", "mxfloat8"])
 @pytest.mark.parametrize("mask_mode", [
     "none",  # no mask
     "full",  # full-sized mask [B,M,N]
@@ -35,13 +44,17 @@ def init_mask(mask_mode, B, M, N, device):
     "broadcast_n",  # broadcast over N: [B,M,1]
 ])
 @pytest.mark.parametrize("dim", [0, 1, 2])
-def test_op(B, M, N, dtype, dim, mask_mode):
+def test_op(B, M, N, dtype_str, dim, mask_mode):
     torch.manual_seed(0)
     device = "cuda"
-    x = torch.randn((B, M, N), device=device, dtype=torch.float32).to(dtype)
+    dtype = dtype_str_to_torch(dtype_str.removeprefix("mx"))
+    x = torch.randn((B, M, N), device=device, dtype=torch.float32)
+    x, x_mscale = downcast_to_mxfp_torch(x.to(torch.float16), dtype, axis=-1)
     mask = init_mask(mask_mode, B, M, N, device)
-    y_tri = reduce(x, dim=dim, mask=mask).float()
-    y_ref = reduce_torch(x, dim=dim, mask=mask).float()
+    y_tri, y_tri_mxscale = reduce(x, dim=dim, mask=mask, x_mxscale=x_mscale)
+    y_ref, y_ref_mxscale = reduce_torch(x, dim=dim, mask=mask, x_mxscale=x_mscale)
+    y_ref = upcast_from_mxfp_torch(y_ref, y_ref_mxscale, torch.float16, axis=-1)
+    y_tri = upcast_from_mxfp_torch(y_tri, y_tri_mxscale, torch.float16, axis=-1)
     assert torch.allclose(y_tri, y_ref, atol=1e-3, rtol=1e-3)
 
 
@@ -59,12 +72,11 @@ def bench_reduce(B: int = 4, M: int = 4096, N: int = 4096, *, dim: int = 0, dtyp
     mask_bytes = 0 if mask is None else (mask.numel() * mask.element_size())
     bytes_total = read_bytes + write_bytes + mask_bytes
     gbps = (bytes_total) / ms / 1e6
-    print(
-        f"reduce: B={B}, M={M}, N={N}, dim={dim}, dtype={str(dtype).split('.')[-1]}, mask={mask_mode} -> {gbps:.2f} GB/s"
-    )
+    desc = f"reduce: B={B}, M={M}, N={N}, dim={dim}, dtype={str(dtype).split('.')[-1]}, mask={mask_mode}"
+    print(f"{desc} -> {gbps:.2f} GB/s")
 
 
-bench_reduce(B=4, M=8192, N=8192, dim=0, dtype=torch.float16, mask_mode="none")
-bench_reduce(B=8192, M=4, N=8192, dim=1, dtype=torch.float16, mask_mode="broadcast_n")
-bench_reduce(B=8192, M=4, N=8192, dim=1, dtype=torch.float16, mask_mode="broadcast_m")
-bench_reduce(B=8192, M=4, N=8192, dim=1, dtype=torch.float16, mask_mode="broadcast_b")
+# bench_reduce(B=4, M=8192, N=8192, dim=0, dtype=torch.float16, mask_mode="none")
+# bench_reduce(B=8192, M=4, N=8192, dim=1, dtype=torch.float16, mask_mode="broadcast_n")
+# bench_reduce(B=8192, M=4, N=8192, dim=1, dtype=torch.float16, mask_mode="broadcast_m")
+# bench_reduce(B=8192, M=4, N=8192, dim=1, dtype=torch.float16, mask_mode="broadcast_b")

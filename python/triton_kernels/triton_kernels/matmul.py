@@ -12,12 +12,12 @@ from triton_kernels import target_info
 from triton_kernels.numerics import InFlexData, OutFlexData
 from triton_kernels.target_info import is_cuda
 # details
-from .matmul_ogs_details._matmul_ogs import _matmul_ogs
-from .matmul_ogs_details._p_matmul_ogs import _p_matmul_ogs, get_per_device_per_stream_alloc_fn
-from .matmul_ogs_details._reduce_grouped import _reduce_grouped
+from .matmul_details._matmul import _matmul
+from .matmul_details._p_matmul import _p_matmul, get_per_device_per_stream_alloc_fn
+from .matmul_details._reduce_grouped import _reduce_grouped
 from .numerics_details.mxfp import MXFP_BLOCK_SIZE
 from .tensor_details.layout_details.strided import StridedLayout
-from .matmul_ogs_details.opt_flags import make_opt_flags, update_opt_flags_constraints, InapplicableConstraint
+from .matmul_details.opt_flags import make_opt_flags, update_opt_flags_constraints, InapplicableConstraint
 from .specialize import specialize
 from .tensor import Storage, Tensor, FP4, bitwidth, wrap_torch_tensor, RaggedTensorMetadata
 
@@ -120,11 +120,11 @@ def get_kernels(epilogue: FnSpecs = FnSpecs.default(), fused_activation: FnSpecs
     do_not_specialize = fused_activation.fn_arg_do_not_specialize + epilogue.fn_arg_do_not_specialize
     import types
 
-    module = types.ModuleType(f"matmul_ogs_{'_'.join(key)}")
+    module = types.ModuleType(f"matmul_{'_'.join(key)}")
     sys.modules[module.__name__] = module
-    module._matmul_ogs = specialize(_matmul_ogs, module, spec_constants, spec_tuples,
+    module._matmul = specialize(_matmul, module, spec_constants, spec_tuples,
                                     do_not_specialize=do_not_specialize)
-    module._p_matmul_ogs = specialize(_p_matmul_ogs, module, spec_constants, spec_tuples,
+    module._p_matmul = specialize(_p_matmul, module, spec_constants, spec_tuples,
                                       do_not_specialize=do_not_specialize)
     module._reduce_grouped = specialize(_reduce_grouped, module, spec_constants, spec_tuples,
                                         do_not_specialize=do_not_specialize)
@@ -150,10 +150,10 @@ def should_upcast_indices(*args):
 
 
 # This supports computing dw for ragged matmul.  Note the correspondence:
-#   fwd pass:      y = matmul_ogs(x, w, ...)
-#   bwd pass (dw): dw = matmul_ogs(x.T, dy, ...)
+#   fwd pass:      y = matmul(x, w, ...)
+#   bwd pass (dw): dw = matmul(x.T, dy, ...)
 #
-# Thus, "our" x, w, and y (as seen by matmul_ogs) correspond to x.T, dy, dw, respectively.
+# Thus, "our" x, w, and y (as seen by matmul) correspond to x.T, dy, dw, respectively.
 # To avoid confusion, now we'll stick to "x, w, y" terminology.
 #
 # Assume that y.shape == (N_EXPTS, M, N), x.shape == (M, K), w.shape = (K_W, N).
@@ -317,7 +317,7 @@ def apply_allocation(allocation: MatmulAllocation, output):
 # -----------------------------------------------------------------------------
 # Canonicalize
 # -----------------------------------------------------------------------------
-# the `matmul_ogs` kernel can operate on 2D or 3D inputs depending on the mode being used
+# the `matmul` kernel can operate on 2D or 3D inputs depending on the mode being used
 # we can canonicalize storages to make the implementation more uniform
 
 def _canonicalize_storage(storage, out_ndim, flex_data):
@@ -423,13 +423,13 @@ def reduce_grouped(x: torch.Tensor, indx: torch.Tensor, out: torch.Tensor, out_m
 # Triton Implementation
 # -----------------------------------------------------------------------------
 
-def matmul_ogs_set_idle_sms(num_idle_sms):
+def matmul_set_idle_sms(num_idle_sms):
     """
     persistent kernels will leave `num_idle_sms` idle
     """
     update_opt_flags_constraints({"idle_sms": num_idle_sms})
 
-def matmul_ogs(x, w, bias,
+def matmul(x, w, bias,
                routing_data: RoutingData | None = None,
                gather_indx: GatherIndx | None = None,
                scatter_indx: ScatterIndx | None = None,
@@ -667,7 +667,7 @@ def matmul_ogs(x, w, bias,
         "reduce_rank": fused_comm.reduce_rank,
         "n_reduce_shards": fused_comm.n_reduce_shards,
     } if fused_comm is not None else {}
-    (kernels._p_matmul_ogs if opt_flags.is_persistent else kernels._matmul_ogs)[(grid,)](
+    (kernels._p_matmul if opt_flags.is_persistent else kernels._matmul)[(grid,)](
                    y_tensor_or_tma, y_storage.data, *out_matmul.stride(),
                    *((None, out_matmul_scale, None) if out_matmul_has_mx else out_matmul_flex),
                    *out_matmul_scale_strides[-4:],
@@ -748,7 +748,7 @@ def matmul_ogs(x, w, bias,
 # Reference Implementation
 # -----------------------------------------------------------------------------
 
-def matmul_ogs_torch(x, w, bias,
+def matmul_torch(x, w, bias,
                  routing_data: RoutingData = None,
                  gather_indx: GatherIndx = None,
                  scatter_indx: ScatterIndx = None,
@@ -768,7 +768,7 @@ def matmul_ogs_torch(x, w, bias,
         for expt in range(n_expts_tot):
             k = inner_routing_data.base.expt_hist[expt].item()
             if k > 0:
-                out[expt] = matmul_ogs_torch(
+                out[expt] = matmul_torch(
                     x[:, start_x:start_x+k], w[start_w:start_w+k, :], None,
                     None, None, None, None, betas, gammas, None, round_x, round_y
                 )
