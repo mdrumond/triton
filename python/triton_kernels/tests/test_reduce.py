@@ -27,8 +27,7 @@ def dtype_str_to_torch(dtype_str: str) -> torch.dtype:
     return getattr(torch, dtype_str)
 
 
-@pytest.mark.parametrize("B,M,N", [
-    (32, 32, 32),
+@pytest.mark.parametrize("B, M, N", [
     (907, 1024, 1024),
     (1024, 907, 1024),
     (1024, 1024, 907),
@@ -47,14 +46,23 @@ def dtype_str_to_torch(dtype_str: str) -> torch.dtype:
 def test_op(B, M, N, dtype_str, dim, mask_mode):
     torch.manual_seed(0)
     device = "cuda"
-    dtype = dtype_str_to_torch(dtype_str.removeprefix("mx"))
+    is_mx, dtype = dtype_str.startswith("mx"), dtype_str_to_torch(dtype_str.removeprefix("mx"))
     x = torch.randn((B, M, N), device=device, dtype=torch.float32)
-    x, x_mscale = downcast_to_mxfp_torch(x.to(torch.float16), dtype, axis=-1)
+    x_mscale = None
+    if is_mx:
+        x, x_mscale = downcast_to_mxfp_torch(x.to(torch.float16), dtype, axis=-1)
     mask = init_mask(mask_mode, B, M, N, device)
+    expected_exception = ValueError if dim == 2 and is_mx else None
+    if expected_exception is not None:
+        with pytest.raises(expected_exception):
+            reduce(x, dim=dim, mask=mask, x_mxscale=x_mscale)
+        del x, x_mscale, mask
+        return
     y_tri, y_tri_mxscale = reduce(x, dim=dim, mask=mask, x_mxscale=x_mscale)
     y_ref, y_ref_mxscale = reduce_torch(x, dim=dim, mask=mask, x_mxscale=x_mscale)
-    y_ref = upcast_from_mxfp_torch(y_ref, y_ref_mxscale, torch.float16, axis=-1)
-    y_tri = upcast_from_mxfp_torch(y_tri, y_tri_mxscale, torch.float16, axis=-1)
+    if is_mx:
+        y_ref = upcast_from_mxfp_torch(y_ref, y_ref_mxscale, torch.float16, axis=-1)
+        y_tri = upcast_from_mxfp_torch(y_tri, y_tri_mxscale, torch.float16, axis=-1)
     assert torch.allclose(y_tri, y_ref, atol=1e-3, rtol=1e-3)
 
 

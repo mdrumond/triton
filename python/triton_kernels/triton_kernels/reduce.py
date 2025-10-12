@@ -98,8 +98,10 @@ def reduce(x: torch.Tensor, dim: int, mask: Optional[torch.Tensor] = None, scale
     if dim not in (0, 1, 2):
         raise ValueError("dim must be in {0,1,2}")
     if x_mxscale is not None:
+        if dim == 2:
+            raise ValueError("reduction over the micro-scaled dimension not supported")
         assert x.shape[:-2] == x_mxscale.shape[:-2]
-        assert x.shape[-1] == 32 * x_mxscale.shape[-1]
+        assert triton.cdiv(x.shape[-1], 32) * 32 == x_mxscale.shape[-1] * 32
         assert dim != -1
     # input shapes
     dims = (0, 1, 2)
@@ -147,38 +149,38 @@ def reduce(x: torch.Tensor, dim: int, mask: Optional[torch.Tensor] = None, scale
         x,
         stride_xr,
         stride_x0,
-        stride_x1,
+        stride_x1,  #
         x_mxscale,
         stride_xmxr,
         stride_xmx0,
-        stride_xmx1,
+        stride_xmx1,  #
         y,
         y.stride(0),
-        y.stride(1),
+        y.stride(1),  #
         y_mxscale,
         stride_ymx0,
-        stride_ymx1,
+        stride_ymx1,  #
         mask_arg,
         stride_mr,
         stride_m0,
-        stride_m1,
+        stride_m1,  #
         scale_arg,
         stride_sr,
         stride_s0,
-        stride_s1,
+        stride_s1,  #
         K,
         S0,
-        S1,
-        IS_MASK_NONE=(mask is None),
-        BROADCAST_R=(stride_mr == 0),
-        BROADCAST_S0=(stride_m0 == 0),
-        BROADCAST_S1=(stride_m1 == 0),
-        IS_SCALE_NONE=(scale is None),
-        SCALE_BROADCAST_R=(stride_sr == 0),
-        SCALE_BROADCAST_S0=(stride_s0 == 0),
-        SCALE_BROADCAST_S1=(stride_s1 == 0),
-        BLOCK_S0=BLOCK_S0,
-        BLOCK_S1=BLOCK_S1,
+        S1,  #
+        IS_MASK_NONE=(mask is None),  #
+        BROADCAST_R=(stride_mr == 0),  #
+        BROADCAST_S0=(stride_m0 == 0),  #
+        BROADCAST_S1=(stride_m1 == 0),  #
+        IS_SCALE_NONE=(scale is None),  #
+        SCALE_BROADCAST_R=(stride_sr == 0),  #
+        SCALE_BROADCAST_S0=(stride_s0 == 0),  #
+        SCALE_BROADCAST_S1=(stride_s1 == 0),  #
+        BLOCK_S0=BLOCK_S0,  #
+        BLOCK_S1=BLOCK_S1,  #
         num_warps=4,
     )
     return y, y_mxscale
