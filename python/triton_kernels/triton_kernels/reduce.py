@@ -146,31 +146,13 @@ def reduce(x: torch.Tensor, dim: int, mask: Optional[torch.Tensor] = None, scale
     mask_arg = mask if mask is not None else x
     scale_arg = scale if scale is not None else x
     _reduce[grid](
-        x,
-        stride_xr,
-        stride_x0,
-        stride_x1,  #
-        x_mxscale,
-        stride_xmxr,
-        stride_xmx0,
-        stride_xmx1,  #
-        y,
-        y.stride(0),
-        y.stride(1),  #
-        y_mxscale,
-        stride_ymx0,
-        stride_ymx1,  #
-        mask_arg,
-        stride_mr,
-        stride_m0,
-        stride_m1,  #
-        scale_arg,
-        stride_sr,
-        stride_s0,
-        stride_s1,  #
-        K,
-        S0,
-        S1,  #
+        x, stride_xr, stride_x0, stride_x1,  #
+        x_mxscale, stride_xmxr, stride_xmx0, stride_xmx1,  #
+        y, y.stride(0), y.stride(1),  #
+        y_mxscale, stride_ymx0, stride_ymx1,  #
+        mask_arg, stride_mr, stride_m0, stride_m1,  #
+        scale_arg, stride_sr, stride_s0, stride_s1,  #
+        K, S0, S1,  #
         IS_MASK_NONE=(mask is None),  #
         BROADCAST_R=(stride_mr == 0),  #
         BROADCAST_S0=(stride_m0 == 0),  #
@@ -181,7 +163,7 @@ def reduce(x: torch.Tensor, dim: int, mask: Optional[torch.Tensor] = None, scale
         SCALE_BROADCAST_S1=(stride_s1 == 0),  #
         BLOCK_S0=BLOCK_S0,  #
         BLOCK_S1=BLOCK_S1,  #
-        num_warps=4,
+        num_warps=4  #
     )
     return y, y_mxscale
 
