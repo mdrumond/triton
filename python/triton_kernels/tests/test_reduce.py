@@ -1,8 +1,10 @@
 import pytest
 import torch
 from triton.testing import do_bench
-from triton_kernels.reduce import reduce, reduce_torch
+from triton_kernels.reduce import reduce, reduce_torch, PostprocessFn, FnSpecs
 from triton_kernels.numerics_details.mxfp import upcast_from_mxfp_torch, downcast_to_mxfp_torch
+from triton_kernels.numerics import InFlexData, OutFlexData
+import triton
 
 
 def init_mask(mask_mode, B, M, N, device):
@@ -27,14 +29,25 @@ def dtype_str_to_torch(dtype_str: str) -> torch.dtype:
     return getattr(torch, dtype_str)
 
 
-@pytest.mark.parametrize("B, M, N", [
-    (907, 1024, 1024),
-    (1024, 907, 1024),
-    (1024, 1024, 907),
-    (1024, 1024, 1024),
-    (4, 4, 4),
+@triton.jit
+def plus_a(x, a):
+    return x + a
+
+
+@pytest.mark.parametrize("B, M, N, postprocess_fn", [
+    (907, 1024, 1024, None),
+    (1024, 907, 1024, None),
+    (1024, 1024, 907, None),
+    (1024, 1024, 1024, None),
+    (1024, 1024, 1024, "plus_ten"),
+    (4, 4, 4, None),
 ])
-@pytest.mark.parametrize("dtype_str", ["float16", "float32", "mxfloat8"])
+@pytest.mark.parametrize("dtype_str", [
+    "float16",
+    "float32",
+    "mxfloat8",
+    "flexfloat8",
+])
 @pytest.mark.parametrize("mask_mode", [
     "none",  # no mask
     "full",  # full-sized mask [B,M,N]
@@ -43,27 +56,44 @@ def dtype_str_to_torch(dtype_str: str) -> torch.dtype:
     "broadcast_n",  # broadcast over N: [B,M,1]
 ])
 @pytest.mark.parametrize("dim", [0, 1, 2])
-def test_op(B, M, N, dtype_str, dim, mask_mode):
+def test_op(B, M, N, dtype_str, dim, mask_mode, postprocess_fn):
     torch.manual_seed(0)
     device = "cuda"
-    is_mx, dtype = dtype_str.startswith("mx"), dtype_str_to_torch(dtype_str.removeprefix("mx"))
     x = torch.randn((B, M, N), device=device, dtype=torch.float32)
-    x_mscale = None
-    if is_mx:
+    x_mscale, x_flex = None, None
+    y_flex_tri, y_flex_ref = None, None
+    if is_mx := dtype_str.startswith("mx"):
+        dtype = dtype_str_to_torch(dtype_str.removeprefix("mx"))
         x, x_mscale = downcast_to_mxfp_torch(x.to(torch.float16), dtype, axis=-1)
+    if is_flex := dtype_str.startswith("flex"):
+        dtype = dtype_str_to_torch(dtype_str.removeprefix("flex"))
+        expected_scale = torch.tensor([4], device=device, dtype=torch.float32)
+        x_flex = InFlexData(scale=torch.tensor([2], device=device, dtype=torch.float32))
+        x = x / x_flex.scale
+        x = x.to(dtype)
+        y_flex_tri = OutFlexData(expected_scale=expected_scale, actual_scale=torch.empty_like(expected_scale))
+        y_flex_ref = OutFlexData(expected_scale=expected_scale, actual_scale=torch.empty_like(expected_scale))
     mask = init_mask(mask_mode, B, M, N, device)
     expected_exception = ValueError if dim == 2 and is_mx else None
     if expected_exception is not None:
         with pytest.raises(expected_exception):
             reduce(x, dim=dim, mask=mask, x_mxscale=x_mscale)
-        del x, x_mscale, mask
         return
-    y_tri, y_tri_mxscale = reduce(x, dim=dim, mask=mask, x_mxscale=x_mscale)
-    y_ref, y_ref_mxscale = reduce_torch(x, dim=dim, mask=mask, x_mxscale=x_mscale)
+    if postprocess_fn == "plus_ten":
+        postprocess_fn_tri = PostprocessFn(specs=FnSpecs("plus_a", plus_a, ("a", )), fn_args=(10, ))
+        postprocess_fn_ref = lambda x: x + 10
+    else:
+        postprocess_fn_tri = postprocess_fn_ref = None
+    y_tri, y_tri_mxscale = reduce(x, dim=dim, mask=mask, x_mxscale=x_mscale, x_flex=x_flex, y_flex=y_flex_tri,
+                                  postprocess_fn=postprocess_fn_tri)
+    y_ref, y_ref_mxscale = reduce_torch(x, dim=dim, mask=mask, x_mxscale=x_mscale, x_flex=x_flex, y_flex=y_flex_ref,
+                                        postprocess_fn=postprocess_fn_ref)
     if is_mx:
         y_ref = upcast_from_mxfp_torch(y_ref, y_ref_mxscale, torch.float16, axis=-1)
         y_tri = upcast_from_mxfp_torch(y_tri, y_tri_mxscale, torch.float16, axis=-1)
-    assert torch.allclose(y_tri, y_ref, atol=1e-3, rtol=1e-3)
+    if is_flex:
+        torch.allclose(y_flex_tri.actual_scale, y_flex_ref.actual_scale, atol=1e-3, rtol=1e-3)
+    assert torch.allclose(y_tri.float(), y_ref.float(), atol=1e-3, rtol=1e-3)
 
 
 def bench_reduce(B: int = 4, M: int = 4096, N: int = 4096, *, dim: int = 0, dtype: torch.dtype = torch.float16,
